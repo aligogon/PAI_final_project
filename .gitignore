@@ -1,0 +1,15 @@
+node_modules
+dist
+.DS_Store
+
+
+*.md
+package.json
+vite.config.js
+index.html
+dev/
+thumbnail/
+writeup/
+video/
+tools/
+
