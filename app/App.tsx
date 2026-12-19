@@ -4,6 +4,8 @@
 import {useEffect, useMemo, useRef, useState} from 'react';
 import type {MouseEvent as ReactMouseEvent} from 'react';
 import {
+  Bar,
+  BarChart,
   CartesianGrid,
   Legend,
   ReferenceArea,
@@ -146,7 +148,12 @@ function calibrate(w: number[], set: Row[]) {
 
 const pct = (x: number, d = 1) => `${(100 * x).toFixed(d)}%`;
 
-type Cuts = {xist: number; y: number};
+// xist, y: halfway points between male and female normals. yLowMale: the lowest Y-score of any normal male.
+type Cuts = {xist: number; y: number; yLowMale: number};
+
+/** Exploratory rule (chosen after opening the test set): a male tumour whose Y-score is below every normal male, with XIST off. */
+const isYLowered = (r: Row, cuts: Cuts) =>
+  r.tissue === 'tumour' && r.recordedSex === 'male' && r.yScore < cuts.yLowMale && r.xist < cuts.xist;
 type Pattern = 'typical male' | 'typical female' | 'both on' | 'neither on';
 
 /** Expression pattern from both genes. "High" means above the halfway point between male and female normals. */
@@ -486,6 +493,7 @@ function SampleExplorer({
   const [pattern, setPattern] = useState('all');
   const [onlyFlags, setOnlyFlags] = useState(false);
   const [onlySelected, setOnlySelected] = useState(false);
+  const [onlyYLow, setOnlyYLow] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
   const rowRefs = useRef(new Map<string, HTMLTableRowElement>());
 
@@ -496,6 +504,7 @@ function SampleExplorer({
     .filter(r => pattern === 'all' || patternOf(r, cuts) === pattern)
     .filter(r => !onlyFlags || isFlag(w, r))
     .filter(r => !onlySelected || selected.includes(r.sample))
+    .filter(r => !onlyYLow || isYLowered(r, cuts))
     .sort((a, b) => pRecorded(w, a) - pRecorded(w, b));
   const hidden = selected.filter(s => data.some(r => r.sample === s) && !shown.some(r => r.sample === s)).length;
 
@@ -549,6 +558,12 @@ function SampleExplorer({
         <label>
           <input type="checkbox" checked={onlySelected} onChange={e => setOnlySelected(e.target.checked)} style={check} /> Only selected
         </label>
+        {open && (
+          <label>
+            <input type="checkbox" checked={onlyYLow} onChange={e => setOnlyYLow(e.target.checked)} style={check} /> Only “Y
+            lowered” (male tumours, exploratory)
+          </label>
+        )}
       </div>
       <SelectionBar selected={selected} onToggle={onToggle} onClear={onClear} />
       <p style={{fontSize: 16, margin: '4px 0'}}>
@@ -616,6 +631,129 @@ function SampleExplorer({
   );
 }
 
+/** Exploratory section: looked at after the locked test set was opened, so it tests no guess made beforehand. */
+function Exploratory({normals, tumours, w, cuts}: {normals: Row[]; tumours: Row[]; w: number[]; cuts: Cuts}) {
+  const maleNormals = normals.filter(r => r.recordedSex === 'male');
+  const maleTumours = tumours.filter(r => r.recordedSex === 'male');
+  const lowered = maleTumours.filter(r => isYLowered(r, cuts));
+  const [lo, hi] = binomRange(lowered.length, maleTumours.length);
+  const normalByPatient = new Map(normals.map(r => [r.patient, r]));
+  const pairs = lowered.filter(r => normalByPatient.has(r.patient));
+  const pairsNormalOk = pairs.filter(r => normalByPatient.get(r.patient)!.yScore >= cuts.yLowMale);
+
+  // Histogram of Y-score for male normals and male tumours, as the fraction of each group, in bins of 0.5.
+  const binOf = (y: number) => Math.floor(y * 2) / 2;
+  const allBins = [...maleNormals, ...maleTumours].map(r => binOf(r.yScore));
+  const bins: number[] = [];
+  for (let b = Math.min(...allBins); b <= Math.max(...allBins) + 1e-9; b += 0.5) bins.push(Math.round(b * 2) / 2);
+  const hist = bins.map(b => ({
+    bin: b.toFixed(1),
+    normal: maleNormals.filter(r => binOf(r.yScore) === b).length / maleNormals.length,
+    tumour: maleTumours.filter(r => binOf(r.yScore) === b).length / maleTumours.length,
+  }));
+
+  // Recorded males just past the 50% line, but not confident disagreements.
+  const pastLine = maleTumours
+    .filter(r => pRecorded(w, r) >= 1 - CONFIDENT && pRecorded(w, r) < 0.5)
+    .sort((a, b) => pRecorded(w, a) - pRecorded(w, b));
+  const femaleBoth = tumours.filter(r => r.recordedSex === 'female' && patternOf(r, cuts) === 'both on');
+
+  return (
+    <>
+      <h2>Exploratory: signs of Y loss</h2>
+      <p style={{background: '#fef3c7', border: '1px solid #92400e', padding: '8px 12px', borderRadius: 6}}>
+        <strong>Note:</strong> everything in this section was looked for <em>after</em> opening the locked test set. It
+        doesn’t test a guess made beforehand, so read it as ideas for further work, not as a result.
+      </p>
+      <p>
+        The model can’t flag Y loss (see the limit above), so we look at the Y-score directly. Call a male tumour{' '}
+        <strong>“Y lowered”</strong> if its Y-score is below every normal male (below {cuts.yLowMale.toFixed(2)}) while XIST
+        stays off (below {cuts.xist.toFixed(1)}). <strong>{lowered.length}</strong> of {maleTumours.length} male tumours are
+        “Y lowered” ({pct(lowered.length / maleTumours.length)}). A binomial model says this fits a true rate anywhere from{' '}
+        {pct(lo)} to {pct(hi)}.
+      </p>
+      <p>
+        Studies of clear cell kidney tumours report Y loss in about 40% of men
+        <Cite ids={[4, 5]} />. Our number may be lower for two reasons. A tumour sample also contains normal cells, which
+        keep their Y
+        <Cite ids={[8]} />, so the Y-score drops less than the cancer cells do. And our rule is strict: a tumour must fall
+        below the lowest of {maleNormals.length} normal males to count.
+      </p>
+      <div role="img" aria-label="Bar chart of the Y-score of male normal samples and male tumours, as a fraction of each group. Tumours have a longer tail toward low Y-scores." style={{width: '100%', height: 340, marginTop: 8}}>
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={hist} margin={{top: 8, right: 24, bottom: 40, left: 24}}>
+            <CartesianGrid strokeDasharray="3 3" />
+            <XAxis dataKey="bin" tick={{fontSize: 16}} label={{value: 'Y-score (log2), bins of 0.5', position: 'insideBottom', offset: -28, fontSize: 16}} />
+            <YAxis tick={{fontSize: 16}} tickFormatter={(v: number) => `${Math.round(v * 100)}%`} label={{value: 'share of group', angle: -90, position: 'insideLeft', fontSize: 16, dy: 50}} />
+            <Tooltip formatter={(v: unknown) => pct(Number(v))} />
+            <Legend verticalAlign="top" wrapperStyle={{fontSize: 16}} />
+            <ReferenceLine x={binOf(cuts.yLowMale).toFixed(1)} stroke="#374151" strokeDasharray="6 4" label={{value: 'lowest normal male', position: 'insideTopLeft', fontSize: 16}} />
+            <Bar dataKey="normal" name="male normals" fill={COLORS.male} />
+            <Bar dataKey="tumour" name="male tumours" fill="#0f766e" />
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+      <p>
+        {pairs.length} of the “Y lowered” tumours have a normal sample from the same patient, and in{' '}
+        {pairsNormalOk.length} of them the normal sample has a Y-score in the normal male range. For those patients, the Y
+        signal dropped in the tumour itself, not in the whole person. You can list all “Y lowered” tumours with the filter in
+        the table “Explore every sample”.
+      </p>
+
+      <h3>The {pastLine.length} males just past the line</h3>
+      <p>
+        These recorded males are on the “female” side of the dashed line, but the model is less than {pct(CONFIDENT, 0)}{' '}
+        sure, so they’re not confident disagreements.
+      </p>
+      <table style={{borderCollapse: 'collapse', width: '100%', fontSize: 16}}>
+        <caption style={{textAlign: 'left', marginBottom: 6}}>Recorded male tumours with a 5% to 50% chance of being male.</caption>
+        <thead>
+          <tr>
+            <th style={cell}>Sample</th>
+            <th style={cell}>XIST</th>
+            <th style={cell}>Y-score</th>
+            <th style={cell}>Chance of male</th>
+            <th style={cell}>Pattern</th>
+            <th style={cell}>Matched normal</th>
+          </tr>
+        </thead>
+        <tbody>
+          {pastLine.map(r => {
+            const n = normalByPatient.get(r.patient);
+            return (
+              <tr key={r.sample}>
+                <td style={cell}>{r.sample}</td>
+                <td style={cell}>{r.xist.toFixed(1)}</td>
+                <td style={cell}>{r.yScore.toFixed(1)}</td>
+                <td style={cell}>{pct(pRecorded(w, r))}</td>
+                <td style={cell}>{explainPattern(r, cuts)}</td>
+                <td style={cell}>{n ? `XIST ${n.xist.toFixed(1)}, Y-score ${n.yScore.toFixed(1)} (${pct(pRecorded(w, n))} male)` : 'none'}</td>
+              </tr>
+            );
+          })}
+        </tbody>
+      </table>
+      <p>
+        All of them have XIST at almost female level (a typical female normal is about 12) <em>and</em> Y genes still present,
+        so they don’t look like label errors: a real female has no Y. The best guess is that the tumour <strong>switched XIST
+        on</strong>, which some male cancers do, sometimes with an extra copy of the X chromosome
+        <Cite ids={[7]} />. Their Y-scores are also below a typical normal male (about {avg(normals.filter(r => r.recordedSex === 'male').map(r => r.yScore)).toFixed(1)}), so some Y loss may be happening too. Copy-number data from TCGA could test both
+        ideas, because it measures how many copies of X and Y the tumour DNA has.
+      </p>
+
+      <h3>Open questions</h3>
+      <ul>
+        <li>
+          {femaleBoth.length} recorded female tumours have both signals on (XIST and some Y). Contamination with another
+          sample, or something else?
+        </li>
+        <li>Does copy-number data confirm Y loss in the “Y lowered” tumours, and an extra X in the males with XIST on?</li>
+        <li>Is Y loss linked to the tumour’s stage or grade, or to survival? (TCGA has these clinical data.)</li>
+      </ul>
+    </>
+  );
+}
+
 const cell = {border: '1px solid #9ca3af', padding: '6px 10px', textAlign: 'left' as const};
 
 export default function App() {
@@ -653,7 +791,11 @@ export default function App() {
     (avg(normals.filter(r => r.recordedSex === 'male').map(r => r.yScore)) +
       avg(normals.filter(r => r.recordedSex === 'female').map(r => r.yScore))) /
     2;
-  const cuts: Cuts = {xist: xistCut, y: yCut};
+  const cuts: Cuts = {
+    xist: xistCut,
+    y: yCut,
+    yLowMale: Math.min(...normals.filter(r => r.recordedSex === 'male').map(r => r.yScore)),
+  };
 
   const normalFlags = normals.filter(r => isFlag(w, r));
   const [lo, hi] = binomRange(normalFlags.length, normals.length);
@@ -982,6 +1124,7 @@ export default function App() {
 
       {open && (
         <>
+          <Exploratory normals={normals} tumours={tumours} w={w} cuts={cuts} />
 
           <h2>What it means</h2>
           <p>
