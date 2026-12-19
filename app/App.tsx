@@ -2,9 +2,11 @@
 // Real data (not simulated): TCGA-KIRC expression and clinical data from the UCSC Xena TCGA hub,
 // cut down by data-prep/prepare_kirc.py.
 import {useEffect, useMemo, useRef, useState} from 'react';
+import type {MouseEvent as ReactMouseEvent} from 'react';
 import {
   CartesianGrid,
   Legend,
+  ReferenceArea,
   ReferenceLine,
   ResponsiveContainer,
   Scatter,
@@ -12,8 +14,11 @@ import {
   Tooltip,
   XAxis,
   YAxis,
+  useXAxisInverseScale,
+  useYAxisInverseScale,
 } from 'recharts';
 import rawRows from './kirc_sex.json';
+import {Background, Cite, References} from './Background';
 
 type Row = {
   sample: string;
@@ -169,6 +174,7 @@ function explainPattern(r: Row, cuts: Cuts): string {
 }
 
 type Point = Row & {x: number; y: number; chance: number};
+const MAX_SELECTED = 5;
 
 function Tip({active, payload}: {active?: boolean; payload?: {payload: Point}[]}) {
   if (!active || !payload || !payload.length) return null;
@@ -185,9 +191,46 @@ function Tip({active, payload}: {active?: boolean; payload?: {payload: Point}[]}
       <div>XIST: {d.xist.toFixed(2)}</div>
       <div>Y-score: {d.yScore.toFixed(2)}</div>
       <div>Chance of recorded sex: {pct(d.chance, 2)}</div>
-      <div style={{color: '#4b5563'}}>Click to select it in the table</div>
+      <div style={{color: '#4b5563'}}>Click to select or unselect</div>
     </div>
   );
+}
+
+/** The selected samples, numbered like their rings in the plots, each with a button to remove it. */
+function SelectionBar({selected, onToggle, onClear}: {selected: string[]; onToggle: (s: string) => void; onClear: () => void}) {
+  if (!selected.length) return null;
+  return (
+    <div style={{display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', fontSize: 16, margin: '6px 0'}}>
+      <span>
+        Selected ({selected.length} of {MAX_SELECTED}):
+      </span>
+      {selected.map((s, i) => (
+        <button
+          key={s}
+          type="button"
+          onClick={() => onToggle(s)}
+          aria-label={`Unselect sample ${i + 1}, ${s}`}
+          style={{fontSize: 16, padding: '2px 8px', border: `2px solid ${COLORS.selected}`, borderRadius: 12, background: '#f5f3ff', cursor: 'pointer'}}
+        >
+          {i + 1}. {s} ✕
+        </button>
+      ))}
+      <button type="button" onClick={onClear} style={{fontSize: 16, padding: '2px 8px', cursor: 'pointer'}}>
+        Clear all
+      </button>
+    </div>
+  );
+}
+
+type Range = [number, number];
+type View = {x: Range; y: Range};
+type Inverse = {x?: (px: number) => unknown; y?: (px: number) => unknown};
+
+/** Renders nothing; it only hands the chart's pixel-to-value functions to the zoom code. */
+function ScaleGrabber({target}: {target: {current: Inverse}}) {
+  target.current.x = useXAxisInverseScale();
+  target.current.y = useYAxisInverseScale();
+  return null;
 }
 
 function ExprScatter({
@@ -196,55 +239,178 @@ function ExprScatter({
   w,
   flagged,
   selected,
-  onSelect,
+  onToggle,
+  onClear,
 }: {
   label: string;
   data: Row[];
   w: number[];
   flagged: Set<string>;
-  selected: string | null;
-  onSelect: (sample: string) => void;
+  selected: string[];
+  onToggle: (sample: string) => void;
+  onClear: () => void;
 }) {
-  const xs = data.map(r => r.xist);
-  const xMin = Math.floor(Math.min(...xs));
-  const xMax = Math.ceil(Math.max(...xs));
+  const full: View = {
+    // A margin of 0.5 so points on the edge are not cut in half.
+    x: [Math.floor(Math.min(...data.map(r => r.xist)) - 0.5), Math.ceil(Math.max(...data.map(r => r.xist)) + 0.5)],
+    y: [Math.floor(Math.min(...data.map(r => r.yScore)) - 0.5), Math.ceil(Math.max(...data.map(r => r.yScore)) + 0.5)],
+  };
+  const [zoom, setZoom] = useState<View | null>(null);
+  const view = zoom ?? full;
+  const boxRef = useRef<HTMLDivElement>(null);
+  const inverse = useRef<Inverse>({});
+  const [drag, setDrag] = useState<{px: number; py: number; x0: number; y0: number; x1: number; y1: number} | null>(null);
+  const justDragged = useRef(false);
+  const dragStart = useRef<{px: number; py: number; x: number; y: number} | null>(null);
+
+  const inView = (r: Row) => r.xist >= view.x[0] && r.xist <= view.x[1] && r.yScore >= view.y[0] && r.yScore <= view.y[1];
   // Decision line: w0 + w1*x + w2*y = 0, where the model gives 50% male.
   const lineY = (x: number) => -(w[0] + w[1] * x) / w[2];
   const point = (r: Row): Point => ({...r, x: r.xist, y: r.yScore, chance: pRecorded(w, r)});
-  const series = (sex: 'male' | 'female') => data.filter(r => r.recordedSex === sex && !flagged.has(r.sample)).map(point);
-  const flags = data.filter(r => flagged.has(r.sample)).map(point);
-  const sel = data.filter(r => r.sample === selected).map(point);
-  const click = (d: {payload?: Point}) => d && d.payload && onSelect(d.payload.sample);
-  const ring = (props: {cx?: number; cy?: number}) => (
-    <circle cx={props.cx} cy={props.cy} r={10} fill="none" stroke={COLORS.selected} strokeWidth={3} />
-  );
+  const visible = data.filter(inView);
+  const series = (sex: 'male' | 'female') => visible.filter(r => r.recordedSex === sex && !flagged.has(r.sample)).map(point);
+  const flags = visible.filter(r => flagged.has(r.sample)).map(point);
+  const sel = visible.filter(r => selected.includes(r.sample)).map(point);
+  const click = (d: {payload?: Point}) => {
+    if (justDragged.current) return;
+    if (d && d.payload) onToggle(d.payload.sample);
+  };
+  const ring = (props: {cx?: number; cy?: number; payload?: Point}) => {
+    const n = props.payload ? selected.indexOf(props.payload.sample) + 1 : 0;
+    return (
+      <g>
+        <circle cx={props.cx} cy={props.cy} r={10} fill="none" stroke={COLORS.selected} strokeWidth={3} />
+        <text x={(props.cx ?? 0) + 12} y={(props.cy ?? 0) - 10} fontSize={16} fontWeight={700} fill={COLORS.selected}>
+          {n}
+        </text>
+      </g>
+    );
+  };
+
+  // ----- Zoom
+  const clampRange = (r: Range, lim: Range): Range => {
+    const width = Math.min(r[1] - r[0], lim[1] - lim[0]);
+    const lo = Math.max(lim[0], Math.min(r[0], lim[1] - width));
+    return [lo, lo + width];
+  };
+  const scaleView = (f: number) => {
+    const c = (r: Range): Range => {
+      const mid = (r[0] + r[1]) / 2;
+      const half = ((r[1] - r[0]) * f) / 2;
+      return [mid - half, mid + half];
+    };
+    const next = {x: clampRange(c(view.x), full.x), y: clampRange(c(view.y), full.y)};
+    const isFull = next.x[0] <= full.x[0] && next.x[1] >= full.x[1] && next.y[0] <= full.y[0] && next.y[1] >= full.y[1];
+    setZoom(isFull ? null : next);
+  };
+  const selectedHere = data.filter(r => selected.includes(r.sample));
+  const zoomToSelected = () => {
+    if (!selectedHere.length) return;
+    const pad = (lo: number, hi: number): Range => {
+      const m = Math.max(1, (hi - lo) * 0.25);
+      return [lo - m, hi + m];
+    };
+    const inside = (r: Range, lim: Range): Range => [Math.max(r[0], lim[0]), Math.min(r[1], lim[1])];
+    setZoom({
+      x: inside(pad(Math.min(...selectedHere.map(r => r.xist)), Math.max(...selectedHere.map(r => r.xist))), full.x),
+      y: inside(pad(Math.min(...selectedHere.map(r => r.yScore)), Math.max(...selectedHere.map(r => r.yScore))), full.y),
+    });
+  };
+  const toValue = (e: ReactMouseEvent) => {
+    const box = boxRef.current;
+    const {x, y} = inverse.current;
+    if (!box || !x || !y) return null;
+    const rect = box.getBoundingClientRect();
+    const px = e.clientX - rect.left;
+    const py = e.clientY - rect.top;
+    return {px, py, x: Number(x(px)), y: Number(y(py))};
+  };
+  // A drag only starts after the mouse moves a few pixels, so a plain click still selects a point.
+  const onDown = (e: ReactMouseEvent) => {
+    dragStart.current = toValue(e);
+  };
+  const onMove = (e: ReactMouseEvent) => {
+    const start = dragStart.current;
+    if (!start) return;
+    const v = toValue(e);
+    if (!v) return;
+    if (drag) setDrag({...drag, x1: v.x, y1: v.y});
+    else if (Math.abs(v.px - start.px) > 4 || Math.abs(v.py - start.py) > 4)
+      setDrag({px: start.px, py: start.py, x0: start.x, y0: start.y, x1: v.x, y1: v.y});
+  };
+  const onUp = (e: ReactMouseEvent) => {
+    dragStart.current = null;
+    if (!drag) return;
+    const v = toValue(e);
+    const moved = v && Math.abs(v.px - drag.px) > 8 && Math.abs(v.py - drag.py) > 8;
+    if (moved) {
+      setZoom({
+        x: [Math.min(drag.x0, drag.x1), Math.max(drag.x0, drag.x1)],
+        y: [Math.min(drag.y0, drag.y1), Math.max(drag.y0, drag.y1)],
+      });
+      justDragged.current = true;
+      setTimeout(() => (justDragged.current = false), 0);
+    }
+    setDrag(null);
+  };
+  const tick = (v: number) => String(Math.round(v * 10) / 10);
+  // Round tick marks: whole numbers with a step of 1, 2 or 5, at most about 8 of them.
+  const ticks = (r: Range) => {
+    const width = r[1] - r[0];
+    const step = width <= 3 ? 0.5 : width <= 8 ? 1 : width <= 16 ? 2 : 5;
+    const out: number[] = [];
+    for (let t = Math.ceil(r[0] / step) * step; t <= r[1] + 1e-9; t += step) out.push(Math.round(t * 10) / 10);
+    return out;
+  };
+  const btn = {fontSize: 16, padding: '4px 10px', cursor: 'pointer'};
+
   return (
     <>
-      <div role="img" aria-label={label} style={{width: '100%', height: 420, marginTop: 16}}>
+      <div
+        role="img"
+        aria-label={label}
+        ref={boxRef}
+        onMouseDown={onDown}
+        onMouseMove={onMove}
+        onMouseUp={onUp}
+        onMouseLeave={() => {
+          dragStart.current = null;
+          setDrag(null);
+        }}
+        style={{width: '100%', height: 420, marginTop: 16, userSelect: 'none'}}
+      >
         <ResponsiveContainer width="100%" height="100%">
           <ScatterChart margin={{top: 8, right: 24, bottom: 40, left: 24}}>
+            <ScaleGrabber target={inverse} />
             <CartesianGrid strokeDasharray="3 3" />
             <XAxis
               type="number"
               dataKey="x"
               name="XIST"
-              domain={[xMin, xMax]}
+              domain={view.x}
+              ticks={ticks(view.x)}
+              allowDataOverflow
+              tickFormatter={tick}
               tick={{fontSize: 16}}
-              label={{value: 'XIST, log2 (horizontal)', position: 'insideBottom', offset: -28, fontSize: 16}}
+              label={{value: 'XIST (log2 expression)', position: 'insideBottom', offset: -28, fontSize: 16}}
             />
             <YAxis
               type="number"
               dataKey="y"
               name="Y-score"
+              domain={view.y}
+              ticks={ticks(view.y)}
+              allowDataOverflow
+              tickFormatter={tick}
               tick={{fontSize: 16}}
-              label={{value: 'Y-score, log2 (vertical)', angle: -90, position: 'insideLeft', fontSize: 16, dy: 90}}
+              label={{value: 'Y-score (log2)', angle: -90, position: 'insideLeft', fontSize: 16, dy: 50}}
             />
-            <Tooltip content={<Tip />} />
+            {!drag && <Tooltip content={<Tip />} />}
             <Legend verticalAlign="top" wrapperStyle={{fontSize: 16}} />
             <ReferenceLine
               segment={[
-                {x: xMin, y: lineY(xMin)},
-                {x: xMax, y: lineY(xMax)},
+                {x: view.x[0], y: lineY(view.x[0])},
+                {x: view.x[1], y: lineY(view.x[1])},
               ]}
               stroke="#374151"
               strokeDasharray="6 4"
@@ -260,19 +426,38 @@ function ExprScatter({
               cursor="pointer"
             />
             <Scatter name="confident disagreement" data={flags} fill={COLORS.flag} shape="cross" onClick={click} cursor="pointer" />
-            {sel.length > 0 && <Scatter name="selected sample" data={sel} fill={COLORS.selected} shape={ring} legendType="circle" />}
+            {sel.length > 0 && <Scatter name="selected" data={sel} fill={COLORS.selected} shape={ring} legendType="circle" onClick={click} />}
+            {drag && (
+              <ReferenceArea x1={drag.x0} x2={drag.x1} y1={drag.y0} y2={drag.y1} fill={COLORS.selected} fillOpacity={0.15} stroke={COLORS.selected} />
+            )}
           </ScatterChart>
         </ResponsiveContainer>
       </div>
-      <p style={{fontSize: 16}}>
-        Hover over a point to see its values; click it to select it in the table “Explore every sample” below.
-        {sel.length > 0 && (
-          <>
-            {' '}
-            Selected: <strong>{sel[0].sample}</strong> (purple ring).
-          </>
-        )}
+      <div style={{display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center', fontSize: 16, marginTop: 4}}>
+        <span>Zoom:</span>
+        <button type="button" style={btn} onClick={() => scaleView(0.5)}>
+          Zoom in
+        </button>
+        <button type="button" style={btn} onClick={() => scaleView(2)} disabled={!zoom}>
+          Zoom out
+        </button>
+        <button type="button" style={btn} onClick={zoomToSelected} disabled={!selectedHere.length}>
+          Zoom to selected
+        </button>
+        <button type="button" style={btn} onClick={() => setZoom(null)} disabled={!zoom}>
+          Show all
+        </button>
+        <span style={{color: '#4b5563'}}>
+          {zoom
+            ? `Showing XIST ${tick(view.x[0])} to ${tick(view.x[1])}, Y-score ${tick(view.y[0])} to ${tick(view.y[1])} (${visible.length} of ${data.length} samples).`
+            : 'Or drag a rectangle on the plot.'}
+        </span>
+      </div>
+      <p style={{fontSize: 16, margin: '6px 0'}}>
+        Hover over a point to see its values; click it to select it (up to {MAX_SELECTED}). Selected samples get a numbered ring
+        here and are highlighted in the table “Explore every sample” below.
       </p>
+      <SelectionBar selected={selected} onToggle={onToggle} onClear={onClear} />
     </>
   );
 }
@@ -283,14 +468,16 @@ function SampleExplorer({
   w,
   cuts,
   selected,
-  onSelect,
+  onToggle,
+  onClear,
   open,
 }: {
   data: Row[];
   w: number[];
   cuts: Cuts;
-  selected: string | null;
-  onSelect: (sample: string | null) => void;
+  selected: string[];
+  onToggle: (sample: string) => void;
+  onClear: () => void;
   open: boolean;
 }) {
   const [text, setText] = useState('');
@@ -298,6 +485,7 @@ function SampleExplorer({
   const [sex, setSex] = useState('all');
   const [pattern, setPattern] = useState('all');
   const [onlyFlags, setOnlyFlags] = useState(false);
+  const [onlySelected, setOnlySelected] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
   const rowRefs = useRef(new Map<string, HTMLTableRowElement>());
 
@@ -307,29 +495,26 @@ function SampleExplorer({
     .filter(r => sex === 'all' || r.recordedSex === sex)
     .filter(r => pattern === 'all' || patternOf(r, cuts) === pattern)
     .filter(r => !onlyFlags || isFlag(w, r))
+    .filter(r => !onlySelected || selected.includes(r.sample))
     .sort((a, b) => pRecorded(w, a) - pRecorded(w, b));
-  const selectedHidden = selected !== null && data.some(r => r.sample === selected) && !shown.some(r => r.sample === selected);
+  const hidden = selected.filter(s => data.some(r => r.sample === s) && !shown.some(r => r.sample === s)).length;
 
-  // When a point is clicked in a plot, scroll the table (only the table, not the page) to its row.
+  // When a sample is added to the selection, scroll the table (only the table, not the page) to its row.
+  const last = selected[selected.length - 1];
   useEffect(() => {
-    const row = selected ? rowRefs.current.get(selected) : undefined;
+    const row = last ? rowRefs.current.get(last) : undefined;
     const box = boxRef.current;
     if (row && box) box.scrollTop = row.offsetTop - box.clientHeight / 2;
-  }, [selected]);
+  }, [last]);
 
   const field = {fontSize: 16, padding: '6px 8px', marginLeft: 6};
+  const check = {width: 18, height: 18};
   return (
     <>
       <div style={{display: 'flex', flexWrap: 'wrap', gap: '10px 20px', alignItems: 'center', marginBottom: 10}}>
         <label>
           Search
-          <input
-            type="text"
-            value={text}
-            onChange={e => setText(e.target.value)}
-            placeholder="e.g. TCGA-CJ-5681"
-            style={field}
-          />
+          <input type="text" value={text} onChange={e => setText(e.target.value)} placeholder="e.g. TCGA-CJ-5681" style={field} />
         </label>
         <label>
           Tissue
@@ -358,21 +543,17 @@ function SampleExplorer({
           </select>
         </label>
         <label>
-          <input type="checkbox" checked={onlyFlags} onChange={e => setOnlyFlags(e.target.checked)} style={{width: 18, height: 18}} />{' '}
-          Only confident disagreements
+          <input type="checkbox" checked={onlyFlags} onChange={e => setOnlyFlags(e.target.checked)} style={check} /> Only confident
+          disagreements
+        </label>
+        <label>
+          <input type="checkbox" checked={onlySelected} onChange={e => setOnlySelected(e.target.checked)} style={check} /> Only selected
         </label>
       </div>
+      <SelectionBar selected={selected} onToggle={onToggle} onClear={onClear} />
       <p style={{fontSize: 16, margin: '4px 0'}}>
         Showing {shown.length} of {data.length} samples, least sure first.
-        {selectedHidden && ' The selected sample is hidden by the filters.'}
-        {selected && (
-          <>
-            {' '}
-            <button type="button" onClick={() => onSelect(null)} style={{fontSize: 16}}>
-              Clear selection
-            </button>
-          </>
-        )}
+        {hidden > 0 && ` ${hidden} selected sample${hidden > 1 ? 's are' : ' is'} hidden by the filters.`}
       </p>
       <div
         ref={boxRef}
@@ -396,7 +577,7 @@ function SampleExplorer({
           </thead>
           <tbody>
             {shown.map(r => {
-              const isSel = r.sample === selected;
+              const n = selected.indexOf(r.sample) + 1;
               return (
                 <tr
                   key={r.sample}
@@ -404,16 +585,17 @@ function SampleExplorer({
                     if (el) rowRefs.current.set(r.sample, el);
                     else rowRefs.current.delete(r.sample);
                   }}
-                  style={isSel ? {background: '#ede9fe', outline: `3px solid ${COLORS.selected}`} : undefined}
+                  style={n ? {background: '#ede9fe', outline: `3px solid ${COLORS.selected}`} : undefined}
                 >
                   <td style={cell}>
                     <button
                       type="button"
-                      onClick={() => onSelect(isSel ? null : r.sample)}
-                      aria-pressed={isSel}
-                      title="Select this sample to highlight it in the plot"
+                      onClick={() => onToggle(r.sample)}
+                      aria-pressed={n > 0}
+                      title="Select or unselect this sample"
                       style={{fontSize: 16, background: 'none', border: 'none', padding: 0, color: '#1d4ed8', textDecoration: 'underline', cursor: 'pointer'}}
                     >
+                      {n ? `${n}. ` : ''}
                       {r.sample}
                     </button>
                   </td>
@@ -445,7 +627,20 @@ export default function App() {
     [normals],
   );
   const [open, setOpen] = useState(false);
-  const [selected, setSelected] = useState<string | null>(null);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [selectNote, setSelectNote] = useState('');
+  const toggle = (sample: string) => {
+    setSelected(prev => {
+      if (prev.includes(sample)) return prev.filter(s => s !== sample);
+      return prev.length >= MAX_SELECTED ? prev : [...prev, sample];
+    });
+    const full = selected.length >= MAX_SELECTED && !selected.includes(sample);
+    setSelectNote(full ? `You can select up to ${MAX_SELECTED} samples. Unselect one first.` : '');
+  };
+  const clearSelection = () => {
+    setSelected([]);
+    setSelectNote('');
+  };
 
   // XIST cut-off: halfway between the average XIST of recorded males and females in normal tissue.
   const xistCut =
@@ -492,13 +687,19 @@ export default function App() {
     <main
       style={{fontFamily: 'system-ui, sans-serif', fontSize: 18, lineHeight: 1.5, maxWidth: 860, margin: '24px auto', padding: 16, color: '#111827'}}
     >
+      <div
+        role="status"
+        aria-live="polite"
+        style={selectNote ? {position: 'fixed', bottom: 16, left: 16, right: 16, maxWidth: 520, margin: '0 auto', background: '#111827', color: 'white', padding: '10px 14px', borderRadius: 8, zIndex: 10} : {position: 'absolute', left: -9999}}
+      >
+        {selectNote}
+      </div>
       <h1 style={{fontSize: 30}}>Is the recorded sex wrong, or did the tumour lose its Y chromosome?</h1>
       <p>
-        In TCGA, the sex of each patient comes from the clinical record. Gene expression also tells us sex: <em>XIST</em>{' '}
-        is switched on in female cells, and genes on the Y chromosome are switched on in male cells. When the two
-        disagree, either the label is wrong, or the cells changed. Kidney tumours from men often <strong>lose the Y
-        chromosome</strong>.
+        Hospitals record each patient’s sex, and the cells record it too, in their genes. When the two disagree, either the
+        record is wrong, or the cancer cells changed. This page asks which one it is, for kidney tumours.
       </p>
+      <Background />
 
       <h2>The question</h2>
       <p>
@@ -540,7 +741,8 @@ export default function App() {
         w={w}
         flagged={normalFlagSet}
         selected={selected}
-        onSelect={setSelected}
+        onToggle={toggle}
+        onClear={clearSelection}
       />
       <p>
         In normal tissue, the model confidently disagrees with <strong>{normalFlags.length}</strong> of {normals.length}{' '}
@@ -626,7 +828,8 @@ export default function App() {
             w={w}
             flagged={new Set(tumourFlags.map(r => r.sample))}
             selected={selected}
-            onSelect={setSelected}
+            onToggle={toggle}
+            onClear={clearSelection}
           />
           <p>
             The model confidently disagrees with <strong>{tumourFlags.length}</strong> of {tumours.length} tumours (
@@ -636,7 +839,9 @@ export default function App() {
           <p>
             <strong>A limit of this model:</strong> it can't flag Y loss when XIST is also off. A sample with no XIST and no Y
             gets σ(w₀) = {pct(sigmoid(w[0]), 0)} chance of male, because in normal tissue “female” always meant “XIST on”. So a
-            male tumour that lost its Y still looks male to the model. Here, {tumours.filter(r => r.recordedSex === 'male' && patternOf(r, cuts) === 'neither on').length}{' '}
+            male tumour that lost its Y still looks male to the model. This matters, because Y loss is reported in about 40%
+            of male clear cell kidney tumours
+            <Cite ids={[4, 5]} />. Here, {tumours.filter(r => r.recordedSex === 'male' && patternOf(r, cuts) === 'neither on').length}{' '}
             recorded male tumours have neither gene on; you can find them with the Pattern filter in the table below.
           </p>
 
@@ -706,11 +911,19 @@ export default function App() {
 
       <h2>Explore every sample</h2>
       <p>
-        Filter the samples, or click a sample name to highlight it in the plots (click a point in a plot to find it here).
+        Filter the samples, or click a sample name to select it and highlight it in the plots (up to 5; clicking a point in a plot selects it here too).
         The pattern uses both genes: “on” means above the halfway point between male and female normals (XIST{' '}
         {xistCut.toFixed(1)}, Y-score {yCut.toFixed(1)}).{open ? '' : ' Tumours appear here after the locked test set is opened.'}
       </p>
-      <SampleExplorer data={open ? rows : normals} w={w} cuts={cuts} selected={selected} onSelect={setSelected} open={open} />
+      <SampleExplorer
+        data={open ? rows : normals}
+        w={w}
+        cuts={cuts}
+        selected={selected}
+        onToggle={toggle}
+        onClear={clearSelection}
+        open={open}
+      />
 
       <h2>How much does the penalty matter?</h2>
       <p>
@@ -778,13 +991,15 @@ export default function App() {
         </>
       )}
 
+      <References />
+
       <p style={{fontSize: 16, marginTop: 32}}>
         Data: TCGA-KIRC (The Cancer Genome Atlas, kidney renal clear cell carcinoma) gene expression (IlluminaHiSeq,
         log2(RSEM+1)) and clinical table, from the UCSC Xena TCGA hub,{' '}
         <a href="https://xenabrowser.net/datapages/?cohort=TCGA%20Kidney%20Clear%20Cell%20Carcinoma%20(KIRC)">
           xenabrowser.net
         </a>
-        . TCGA open-access data. Real data, not simulated.
+        . TCGA open-access data. Real data, not simulated. The cell diagram was drawn for this page.
       </p>
     </main>
   );
