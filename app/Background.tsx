@@ -213,19 +213,19 @@ const card = {border: '1px solid #9ca3af', borderRadius: 8, padding: '10px 14px'
 export function Background() {
   return (
     <>
-      <h2>Background, for readers new to biology</h2>
+      <h2>Background</h2>
       <p>
         Every human cell carries its DNA packed into 46 <strong>chromosomes</strong>, in 23 pairs. One pair decides sex:
         females usually have two X chromosomes (XX), and males have one X and one Y (XY).
       </p>
       <p>
         A <strong>gene</strong> is a recipe written in the DNA. When a cell uses a recipe, it makes copies of a message
-        molecule called RNA. A gene’s <strong>expression</strong> is how many copies the cell makes. TCGA measured the
+        molecule called RNA. A gene’s <strong>expression</strong> is how many copies the cell makes. In this project, the Cancer Genome Atlas (TCGA) measured the
         expression of about 20,000 genes in every sample, by reading the RNA (RNA sequencing). The values here are on a
         log2 scale: +1 means twice as many copies, and a value near 0 means almost none.
       </p>
       <p>
-        <strong>XIST, the female signal.</strong> A female cell has two X chromosomes but needs only one working copy, so
+        <strong>XIST gene (X-inactive specific transcript), the female signal.</strong> A female cell has two X chromosomes but for some genes, needs only one working copy, so
         in each female cell one X is switched off. The gene <em>XIST</em> makes an RNA that covers the X being switched
         off, and it is made only from that inactive X
         <Cite ids={[1]} />. So XIST is high in female cells and almost zero in male cells.

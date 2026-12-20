@@ -1486,8 +1486,9 @@ export default function App() {
 
           <h2>What it means</h2>
           <p>
-            <em>To be written by the student, after opening the locked test set.</em> Limit: a model can show that a label
-            and the genes disagree, but it can't prove which one is wrong.
+            On the training set there was no disagreemnt in the data , no erros in labelling, at also no Y losses (that is expected because we are working with normal samples). So we get a model that is highly calibrated. Once we open the test, the four tumours that the model confidently disagrees with (0.8%) look like label errors or sample swaps rather than Y-chromosome loss: both “females” carry Y DNA and show a full male profile, while both “males” lack Y DNA and express XIST at female levels. Also, we should consider a limitation: a model can show that a label
+            and the genes disagree, but it can't prove which one is wrong. That means, in cases where Y chromosome is lost (15% of male tomours in DNA , or 17% in RNA expression, correlated with KDM5C mutation), but if XIST is still of, the model will still flag it as "male". That means we can detect sample swaps but not Y loss. It is interesting to note as well that when we see that RNA expression disagrees clearly with the clinical sex, the most probably error is a metadata one (sample swap or bad gender introduced), however when the signal is not so clear, that means the biology of the tumour might be showing up.
+            The model can prove that a label and a cell disagree, however, it still needs the clinical info to contrast it
           </p>
         </>
       )}
