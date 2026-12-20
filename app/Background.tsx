@@ -47,6 +47,31 @@ export const REFERENCES = [
     text: 'The Cancer Genome Atlas Research Network. Comprehensive molecular characterization of clear cell renal cell carcinoma. Nature 499:43–49 (2013).',
     url: 'https://doi.org/10.1038/nature12222',
   },
+  {
+    id: 10,
+    text: 'Müller M, Zodel K, Abhari BA, Cuomo F, Nizamuddin S, Metzger P, Boerries M, Timmers HTM, Frew IJ. KDM5C and KDM5D mutations have different consequences in clear cell renal cell carcinoma cells. Communications Biology 8:244 (2025).',
+    url: 'https://doi.org/10.1038/s42003-025-07695-8',
+  },
+  {
+    id: 11,
+    text: 'Ellrott K, et al. Scalable open science approach for mutation calling of tumor exomes using multiple genomic pipelines. Cell Systems 6:271–281 (2018).',
+    url: 'https://doi.org/10.1016/j.cels.2018.03.002',
+  },
+  {
+    id: 12,
+    text: 'Mermel CH, et al. GISTIC2.0 facilitates sensitive and confident localization of the targets of focal somatic copy-number alteration in human cancers. Genome Biology 12:R41 (2011).',
+    url: 'https://doi.org/10.1186/gb-2011-12-4-r41',
+  },
+  {
+    id: 13,
+    text: 'Chapman AG, Cotton AM, Kelsey AD, Brown CJ. Differentially methylated CpG island within human XIST mediates alternative P2 transcription and YY1 binding. BMC Genetics 15:89 (2014).',
+    url: 'https://doi.org/10.1186/s12863-014-0089-4',
+  },
+  {
+    id: 14,
+    text: 'Kawakami T, Okamoto K, Ogawa O, Okada Y. XIST unmethylated DNA fragments in male-derived plasma as a tumour marker for testicular cancer. Lancet 363:40–42 (2004).',
+    url: 'https://pubmed.ncbi.nlm.nih.gov/14723995/',
+  },
 ];
 
 /** A citation like [4], linking to the reference list at the bottom of the page. */
@@ -88,19 +113,47 @@ function YChrom({x, y, color}: {x: number; y: number; color: string}) {
   );
 }
 
+/** One RNA molecule, drawn as a short wavy strand, centred at (x, y) and turned by `angle` degrees. */
+function Rna({x, y, angle, color}: {x: number; y: number; angle: number; color: string}) {
+  return (
+    <path
+      d="M -10 0 q 2.5 -5 5 0 t 5 0 t 5 0 t 5 0"
+      transform={`translate(${x} ${y}) rotate(${angle})`}
+      fill="none"
+      stroke={color}
+      strokeWidth={3.5}
+      strokeLinecap="round"
+    />
+  );
+}
+
+const XIST_RNA = '#7c3aed';
+const Y_RNA = '#1e40af';
+
 function CellDiagram() {
-  const dots = [
-    [698, 110],
-    [712, 138],
-    [716, 172],
-    [705, 202],
-    [688, 222],
+  // XIST RNA: many strands lying along both arms of the inactive X (centre 252, 155), covering it.
+  const coat: number[][] = [];
+  [-0.9, -0.6, -0.3, 0.3, 0.6, 0.9].forEach((t, i) => {
+    const side = i % 2 ? 11 : -11; // alternate sides of each arm
+    coat.push([252 + 22 * t + side, 155 + 40 * t, 60]); // along the "\" arm
+    coat.push([252 - 22 * t - side, 155 + 40 * t, -60]); // along the "/" arm
+  });
+  coat.push([252, 140, 0], [252, 170, 0], [240, 155, 90], [264, 155, 90]); // around the centre
+  // Y-gene RNA: strands made at the Y and floating away into the cell.
+  const yRna = [
+    [700, 112, 20],
+    [716, 145, -15],
+    [720, 180, 35],
+    [705, 212, -25],
+    [684, 236, 10],
+    [690, 128, 50],
   ];
   return (
-    <svg viewBox="0 0 820 340" role="img" style={{width: '100%', height: 'auto', margin: '12px 0'}}>
+    <svg viewBox="0 0 820 380" role="img" style={{width: '100%', height: 'auto', margin: '12px 0'}}>
       <title>
-        Diagram. Left: a female cell with two X chromosomes; one X is switched off and covered by XIST RNA. Right: a male
-        cell with one X and one Y chromosome; the Y chromosome makes RNA from Y genes.
+        Diagram. Left: a female cell with two X chromosomes; one X is switched off and covered by many XIST RNA molecules.
+        Right: a male cell with one X and one Y chromosome; RNA molecules made from Y genes float away from the Y. Each RNA
+        molecule is drawn as a short wavy line.
       </title>
       {/* Female cell */}
       <text x={200} y={26} fontSize={20} fontWeight={700} textAnchor="middle" fill="#111827">
@@ -108,8 +161,10 @@ function CellDiagram() {
       </text>
       <circle cx={200} cy={155} r={115} fill="#fff7ed" stroke="#9a3412" strokeWidth={2} />
       <XChrom x={150} y={155} color="#c2410c" />
-      <ellipse cx={252} cy={155} rx={44} ry={60} fill="#c4b5fd" opacity={0.9} />
-      <XChrom x={252} y={155} color="#6b7280" />
+      <XChrom x={252} y={155} color="#9ca3af" />
+      {coat.map(([x, y, a]) => (
+        <Rna key={`${x}-${y}`} x={x} y={y} angle={a} color={XIST_RNA} />
+      ))}
       <text x={150} y={300} fontSize={16} textAnchor="middle" fill="#111827">
         active X
       </text>
@@ -127,8 +182,8 @@ function CellDiagram() {
       <circle cx={620} cy={155} r={115} fill="#eff6ff" stroke="#1e3a8a" strokeWidth={2} />
       <XChrom x={575} y={155} color="#c2410c" />
       <YChrom x={665} y={160} color="#1d4ed8" />
-      {dots.map(([cx, cy]) => (
-        <circle key={`${cx}-${cy}`} cx={cx} cy={cy} r={6} fill="#1d4ed8" />
+      {yRna.map(([x, y, a]) => (
+        <Rna key={`${x}-${y}`} x={x} y={y} angle={a} color={Y_RNA} />
       ))}
       <text x={555} y={300} fontSize={16} textAnchor="middle" fill="#111827">
         active X,
@@ -136,11 +191,18 @@ function CellDiagram() {
       <text x={555} y={320} fontSize={16} textAnchor="middle" fill="#111827">
         no XIST
       </text>
-      <text x={700} y={300} fontSize={16} textAnchor="middle" fill="#1d4ed8">
+      <text x={700} y={300} fontSize={16} textAnchor="middle" fill={Y_RNA}>
         Y, making RNA
       </text>
-      <text x={700} y={320} fontSize={16} textAnchor="middle" fill="#1d4ed8">
-        from Y genes (dots)
+      <text x={700} y={320} fontSize={16} textAnchor="middle" fill={Y_RNA}>
+        from Y genes
+      </text>
+
+      {/* Key */}
+      <Rna x={300} y={360} angle={0} color={XIST_RNA} />
+      <Rna x={330} y={360} angle={0} color={Y_RNA} />
+      <text x={352} y={366} fontSize={16} fill="#111827">
+        = one RNA molecule (a copy made from a gene)
       </text>
     </svg>
   );

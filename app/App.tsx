@@ -29,6 +29,11 @@ type Row = {
   recordedSex: 'male' | 'female';
   xist: number;
   yScore: number;
+  // Tumours only (null when missing), for the exploratory DNA checks:
+  cnY?: number | null; // copy number of chrY, mean log2 ratio (SNP6 segments)
+  cnXist?: number | null; // GISTIC2 copy number at the XIST gene: -2 deep loss … 0 normal … 2 high gain
+  kdm5c?: number | null; // 1 = KDM5C mutated, 0 = not mutated (MC3 calls)
+  methXist?: number | null; // DNA methylation at the start of XIST, 0..1 (mean of 5 probes); also some normals
 };
 const rows = rawRows as Row[];
 
@@ -123,6 +128,12 @@ function binomRange(k: number, n: number): [number, number] {
 }
 
 const avg = (a: number[]) => a.reduce((s, x) => s + x, 0) / a.length;
+const median = (a: number[]) => {
+  const v = [...a].sort((x, y) => x - y);
+  const m = Math.floor(v.length / 2);
+  return v.length % 2 ? v[m] : (v[m - 1] + v[m]) / 2;
+};
+const fmt = (x: number | null | undefined, d = 2) => (x === null || x === undefined ? '–' : x.toFixed(d));
 const isFlag = (w: number[], r: Row) => pRecorded(w, r) < 1 - CONFIDENT;
 
 /** Group rows by the model's chance of male and compare with the fraction recorded male. */
@@ -588,6 +599,13 @@ function SampleExplorer({
               <th style={cell}>Y-score</th>
               <th style={cell}>Pattern</th>
               <th style={cell}>Chance of recorded sex</th>
+              {open && (
+                <>
+                  <th style={cell}>chrY copy number</th>
+                  <th style={cell}>XIST copy number</th>
+                  <th style={cell}>KDM5C mutated</th>
+                </>
+              )}
             </tr>
           </thead>
           <tbody>
@@ -621,6 +639,13 @@ function SampleExplorer({
                   <td style={cell}>{r.yScore.toFixed(2)}</td>
                   <td style={cell}>{patternOf(r, cuts)}</td>
                   <td style={cell}>{pct(pRecorded(w, r), 2)}</td>
+                  {open && (
+                    <>
+                      <td style={cell}>{fmt(r.cnY)}</td>
+                      <td style={cell}>{fmt(r.cnXist, 0)}</td>
+                      <td style={cell}>{r.kdm5c === null || r.kdm5c === undefined ? '–' : r.kdm5c ? 'yes' : 'no'}</td>
+                    </>
+                  )}
                 </tr>
               );
             })}
@@ -741,15 +766,339 @@ function Exploratory({normals, tumours, w, cuts}: {normals: Row[]; tumours: Row[
         ideas, because it measures how many copies of X and Y the tumour DNA has.
       </p>
 
+      <DnaChecks tumours={tumours} w={w} cuts={cuts} />
+
       <h3>Open questions</h3>
       <ul>
         <li>
           {femaleBoth.length} recorded female tumours have both signals on (XIST and some Y). Contamination with another
-          sample, or something else?
+          sample, or something else? Their chrY copy number is in the sample table.
         </li>
-        <li>Does copy-number data confirm Y loss in the “Y lowered” tumours, and an extra X in the males with XIST on?</li>
+        <li>
+          The males with XIST switched on show no extra X copy and keep most of their methylation. Is XIST on in only some of
+          the cells? Data that measure single cells could answer this.
+        </li>
         <li>Is Y loss linked to the tumour’s stage or grade, or to survival? (TCGA has these clinical data.)</li>
       </ul>
+    </>
+  );
+}
+
+/** Exploratory DNA checks: chrY copy number (Y loss), XIST copy number (extra X), and KDM5C mutations. */
+function DnaChecks({tumours, w, cuts}: {tumours: Row[]; w: number[]; cuts: Cuts}) {
+  const withCn = tumours.filter(r => r.cnY !== null && r.cnY !== undefined);
+  const maleCn = withCn.filter(r => r.recordedSex === 'male');
+  const femaleCn = withCn.filter(r => r.recordedSex === 'female');
+  const medMale = median(maleCn.map(r => r.cnY!));
+  const medFemale = median(femaleCn.map(r => r.cnY!));
+  // The student's choice: halfway between the male median and the "no Y" level (the female median).
+  const cut = (medMale + medFemale) / 2;
+  const isLost = (r: Row) => r.cnY !== null && r.cnY !== undefined && r.cnY < cut;
+  const lost = maleCn.filter(isLost);
+  const [lo, hi] = binomRange(lost.length, maleCn.length);
+
+  // Histogram of chrY copy number, bins of 0.25, as the share of each group.
+  const binOf = (v: number) => Math.floor(v * 4) / 4;
+  const all = withCn.map(r => binOf(r.cnY!));
+  const bins: number[] = [];
+  for (let b = Math.min(...all); b <= Math.max(...all) + 1e-9; b += 0.25) bins.push(Math.round(b * 4) / 4);
+  const hist = bins.map(b => ({
+    bin: b.toFixed(2),
+    male: maleCn.filter(r => binOf(r.cnY!) === b).length / maleCn.length,
+    female: femaleCn.filter(r => binOf(r.cnY!) === b).length / femaleCn.length,
+  }));
+
+  // Expression vs DNA, in male tumours that have both.
+  const lowered = (r: Row) => r.yScore < cuts.yLowMale && r.xist < cuts.xist;
+  const cross = [
+    {label: '“Y lowered” (expression)', a: maleCn.filter(r => lowered(r) && isLost(r)).length, b: maleCn.filter(r => lowered(r) && !isLost(r)).length},
+    {label: 'not “Y lowered”', a: maleCn.filter(r => !lowered(r) && isLost(r)).length, b: maleCn.filter(r => !lowered(r) && !isLost(r)).length},
+  ];
+  const xs = maleCn.map(r => r.yScore);
+  const ys = maleCn.map(r => r.cnY!);
+  const mx = avg(xs);
+  const my = avg(ys);
+  const corr =
+    xs.reduce((s, x, i) => s + (x - mx) * (ys[i] - my), 0) /
+    Math.sqrt(xs.reduce((s, x) => s + (x - mx) ** 2, 0) * ys.reduce((s, y) => s + (y - my) ** 2, 0));
+
+  // The 4 clear disagreements and the males just past the line.
+  const special = tumours
+    .filter(r => pRecorded(w, r) < 0.5)
+    .sort((a, b) => pRecorded(w, a) - pRecorded(w, b));
+
+  // Extra X? GISTIC2 at XIST: 1 or 2 means a gain.
+  const maleX = tumours.filter(r => r.recordedSex === 'male' && r.cnXist !== null && r.cnXist !== undefined);
+  const bothOn = maleX.filter(r => patternOf(r, cuts) === 'both on');
+  const typical = maleX.filter(r => patternOf(r, cuts) === 'typical male');
+  const gain = (g: Row[]) => g.filter(r => r.cnXist! >= 1).length;
+
+  // KDM5C and Y loss, in male tumours with both mutation calls and copy number.
+  const maleBoth = maleCn.filter(r => r.kdm5c !== null && r.kdm5c !== undefined);
+  const mut = maleBoth.filter(r => r.kdm5c === 1);
+  const wt = maleBoth.filter(r => r.kdm5c === 0);
+  const kMut = mut.filter(isLost).length;
+  const kWt = wt.filter(isLost).length;
+  const pWt = kWt / wt.length;
+  const [mLo, mHi] = binomRange(kMut, mut.length);
+  const [wLo, wHi] = binomRange(kWt, wt.length);
+  // If mutants lost Y as often as the others (pWt), the chance of seeing kMut or more out of mut.length.
+  const tail = kMut === 0 ? 1 : 1 - binomCdf(kMut - 1, mut.length, pWt);
+  const guessRight = mut.length > 0 && kMut / mut.length < 0.4;
+
+  return (
+    <>
+      <h3>Checking the DNA</h3>
+      <p>
+        Expression tells us whether the Y genes are <em>used</em>; the DNA tells us whether the Y chromosome is{' '}
+        <em>there</em>. TCGA measured the copy number of each chromosome region in {withCn.length} of the tumours (a log2
+        ratio: lower means fewer copies), found the mutations in {tumours.filter(r => r.kdm5c !== null && r.kdm5c !== undefined).length},
+        and summarised the copy number per gene with a method called GISTIC2
+        <Cite ids={[12]} />. Mutations come from the MC3 project
+        <Cite ids={[11]} />.
+      </p>
+
+      <h4>Y loss in the DNA</h4>
+      <p>
+        On this scale, a male tumour that keeps its Y reads about {medMale.toFixed(2)} (the median of male tumours), not 0, and
+        a sample with no Y at all reads about {medFemale.toFixed(2)} (the median of female tumours: the measurement always
+        picks up some background). We call a male tumour <strong>“Y lost”</strong> if its chrY value is below the halfway
+        point, <strong>{cut.toFixed(2)}</strong>. Female tumours are used only to find where “no Y” reads on this scale, not
+        to judge anyone’s sex. A few mislabelled females could shift that level a little, but with {femaleCn.length} of
+        them, two or three odd ones barely move the median. The cut is strict: a tumour with many normal cells, which keep
+        their Y
+        <Cite ids={[8]} />, can lose Y in its cancer cells and still read above the cut.
+      </p>
+      <div role="img" aria-label="Bar chart of chrY copy number in male and female tumours. Female tumours cluster at the lowest values; male tumours form a high group (Y kept) and a lower group (Y lost)." style={{width: '100%', height: 340}}>
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={hist} margin={{top: 8, right: 24, bottom: 40, left: 24}}>
+            <CartesianGrid strokeDasharray="3 3" />
+            <XAxis dataKey="bin" tick={{fontSize: 16}} label={{value: 'chrY copy number (log2 ratio), bins of 0.25', position: 'insideBottom', offset: -28, fontSize: 16}} />
+            <YAxis tick={{fontSize: 16}} tickFormatter={(v: number) => `${Math.round(v * 100)}%`} label={{value: 'share of group', angle: -90, position: 'insideLeft', fontSize: 16, dy: 50}} />
+            <Tooltip formatter={(v: unknown) => pct(Number(v))} />
+            <Legend verticalAlign="top" wrapperStyle={{fontSize: 16}} />
+            <ReferenceLine x={binOf(cut).toFixed(2)} stroke="#374151" strokeDasharray="6 4" label={{value: 'cut', position: 'insideTopRight', fontSize: 16}} />
+            <Bar dataKey="male" name="male tumours" fill={COLORS.male} />
+            <Bar dataKey="female" name="female tumours" fill={COLORS.female} />
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+      <p>
+        <strong>{lost.length}</strong> of {maleCn.length} male tumours are “Y lost” ({pct(lost.length / maleCn.length)}; a
+        binomial model fits a true rate from {pct(lo)} to {pct(hi)}). Published studies report about 40% in clear cell
+        kidney tumours
+        <Cite ids={[4, 5]} />.
+      </p>
+
+      <h4>Do expression and DNA agree?</h4>
+      <p>
+        In male tumours, the expression Y-score and the chrY copy number move together (correlation {corr.toFixed(2)}, where 1
+        would be perfect agreement).
+      </p>
+      <table style={{borderCollapse: 'collapse', width: '100%', fontSize: 16}}>
+        <caption style={{textAlign: 'left', marginBottom: 6}}>Male tumours with both measurements, counted by the two rules.</caption>
+        <thead>
+          <tr>
+            <th style={cell}>Expression rule</th>
+            <th style={cell}>“Y lost” in the DNA</th>
+            <th style={cell}>Y kept in the DNA</th>
+          </tr>
+        </thead>
+        <tbody>
+          {cross.map(c => (
+            <tr key={c.label}>
+              <td style={cell}>{c.label}</td>
+              <td style={cell}>{c.a}</td>
+              <td style={cell}>{c.b}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+
+      <h4>The tumours on the other side of the line</h4>
+      <table style={{borderCollapse: 'collapse', width: '100%', fontSize: 16}}>
+        <caption style={{textAlign: 'left', marginBottom: 6}}>
+          Every tumour with less than 50% chance of its recorded sex, with its DNA. XIST copy number: 0 normal, 1 or 2 gain, −1
+          or −2 loss.
+        </caption>
+        <thead>
+          <tr>
+            <th style={cell}>Sample</th>
+            <th style={cell}>Recorded</th>
+            <th style={cell}>XIST / Y-score (expression)</th>
+            <th style={cell}>chrY copy number</th>
+            <th style={cell}>Y in the DNA</th>
+            <th style={cell}>XIST copy number</th>
+            <th style={cell}>XIST methylation</th>
+          </tr>
+        </thead>
+        <tbody>
+          {special.map(r => (
+            <tr key={r.sample}>
+              <td style={cell}>{r.sample}</td>
+              <td style={cell}>{r.recordedSex}</td>
+              <td style={cell}>
+                {r.xist.toFixed(1)} / {r.yScore.toFixed(1)}
+              </td>
+              <td style={cell}>{fmt(r.cnY)}</td>
+              <td style={cell}>{r.cnY === null || r.cnY === undefined ? '–' : r.cnY < cut ? 'low or absent' : 'present'}</td>
+              <td style={cell}>{fmt(r.cnXist, 0)}</td>
+              <td style={cell}>{fmt(r.methXist)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p>
+        A recorded female whose Y is <em>present</em> in the DNA most likely is not female: a label error or a sample swap.
+        For a recorded male with <em>no</em> Y in the DNA, the DNA can’t tell a label error from a complete Y loss; the
+        expression (XIST on) suggests the first.
+      </p>
+
+      <h4>An extra X in the males with XIST on?</h4>
+      <p>
+        If XIST was switched on because the tumour gained an extra X
+        <Cite ids={[7]} />, the XIST region should show a gain. It doesn’t: {gain(bothOn)} of {bothOn.length} “both on” males{' '}
+        {gain(bothOn) === 1 ? 'has' : 'have'} a gain at XIST ({bothOn.length ? pct(gain(bothOn) / bothOn.length) : '–'}), against {gain(typical)} of{' '}
+        {typical.length} typical males ({pct(gain(typical) / typical.length)}). So this data doesn’t support the extra-X idea.
+        A caveat: GISTIC2 compares each sample with a reference, and how it treats the single X of men can hide some gains.
+      </p>
+
+      <MethylationCheck tumours={tumours} cuts={cuts} />
+
+      <h4>KDM5C mutations and Y loss</h4>
+      <p>
+        <em>KDM5C</em> is a gene on the X chromosome; its partner <em>KDM5D</em> is on the Y. A 2025 study reported that
+        most male clear cell kidney tumours with a <em>KDM5C</em> mutation also lose the Y
+        <Cite ids={[10]} />. That study used the same TCGA-KIRC tumours, but judged Y loss from expression; here we check it in
+        the DNA, so this is not an independent test.
+      </p>
+      <p>
+        <strong>My guess before looking:</strong> fewer than 40% of male tumours with a <em>KDM5C</em> mutation have lost
+        the Y.
+      </p>
+      <table style={{borderCollapse: 'collapse', width: '100%', fontSize: 16}}>
+        <caption style={{textAlign: 'left', marginBottom: 6}}>
+          Male tumours with both mutation calls and copy number ({maleBoth.length}).
+        </caption>
+        <thead>
+          <tr>
+            <th style={cell}>Group</th>
+            <th style={cell}>Tumours</th>
+            <th style={cell}>“Y lost”</th>
+            <th style={cell}>Rate</th>
+            <th style={cell}>Binomial range</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td style={cell}>KDM5C mutated</td>
+            <td style={cell}>{mut.length}</td>
+            <td style={cell}>{kMut}</td>
+            <td style={cell}>{mut.length ? pct(kMut / mut.length) : '–'}</td>
+            <td style={cell}>
+              {pct(mLo)} to {pct(mHi)}
+            </td>
+          </tr>
+          <tr>
+            <td style={cell}>KDM5C not mutated</td>
+            <td style={cell}>{wt.length}</td>
+            <td style={cell}>{kWt}</td>
+            <td style={cell}>{pct(pWt)}</td>
+            <td style={cell}>
+              {pct(wLo)} to {pct(wHi)}
+            </td>
+          </tr>
+        </tbody>
+      </table>
+      <p>
+        My guess was <strong>{guessRight ? 'right' : 'wrong'}</strong>: {kMut} of {mut.length} is{' '}
+        {mut.length ? pct(kMut / mut.length, 0) : '–'}.
+      </p>
+      <p>
+        <strong>How surprising is it?</strong> Suppose tumours with a <em>KDM5C</em> mutation lost the Y exactly as often as
+        the others ({pct(pWt)}). Then the number of Y-lost tumours among {mut.length} mutants follows a binomial
+        distribution, and the chance of seeing {kMut} or more is <strong>{tail < 0.001 ? tail.toExponential(1) : tail.toFixed(3)}</strong>.
+        {tail < 0.05
+          ? ` That is fairly rare (about 1 in ${Math.round(1 / tail)}), which hints that Y loss is more common with a KDM5C mutation, but only weakly.`
+          : ' That is not rare, so this data alone can’t show a link.'}{' '}
+        With only {mut.length} mutant tumours, this is a rough check: the rate for “not mutated” is itself an estimate, and
+        a different cut would change the counts. The 2025 study found low Y expression in 71–94% of its <em>KDM5C</em>-mutant
+        tumours
+        <Cite ids={[10]} />, far more than our {mut.length ? pct(kMut / mut.length, 0) : '–'}. Part of the gap is likely our
+        strict cut, which counts only tumours with a strong drop in Y DNA.
+      </p>
+    </>
+  );
+}
+
+/** Exploratory: DNA methylation at the start of XIST in the males that switched XIST on. */
+function MethylationCheck({tumours, cuts}: {tumours: Row[]; cuts: Cuts}) {
+  const has = tumours.filter(r => r.methXist !== null && r.methXist !== undefined);
+  const typMale = has.filter(r => r.recordedSex === 'male' && patternOf(r, cuts) === 'typical male');
+  const typFemale = has.filter(r => r.recordedSex === 'female' && patternOf(r, cuts) === 'typical female');
+  const bothOn = has.filter(r => r.recordedSex === 'male' && patternOf(r, cuts) === 'both on');
+  const medM = median(typMale.map(r => r.methXist!));
+  const medF = median(typFemale.map(r => r.methXist!));
+  const medB = median(bothOn.map(r => r.methXist!));
+  // Same rule the student chose for chrY: halfway between the two typical groups.
+  const cut = (medM + medF) / 2;
+  const low = bothOn.filter(r => r.methXist! < cut);
+  const males = has.filter(r => r.recordedSex === 'male');
+  const xs = males.map(r => r.xist);
+  const ys = males.map(r => r.methXist!);
+  const mx = avg(xs);
+  const my = avg(ys);
+  const corr =
+    xs.reduce((s, x, i) => s + (x - mx) * (ys[i] - my), 0) /
+    Math.sqrt(xs.reduce((s, x) => s + (x - mx) ** 2, 0) * ys.reduce((s, y) => s + (y - my) ** 2, 0));
+  const guessRight = bothOn.length > 0 && low.length > bothOn.length / 2;
+  const pts = (g: Row[]) => g.map(r => ({x: r.xist, y: r.methXist!, sample: r.sample}));
+  const others = has.filter(r => !typMale.includes(r) && !typFemale.includes(r) && !bothOn.includes(r));
+
+  return (
+    <>
+      <h4>What switched XIST on? DNA methylation</h4>
+      <p>
+        Cells can switch a gene off by putting small chemical marks (<strong>methylation</strong>) on the DNA at the start of
+        the gene. In men, the start of XIST is mostly methylated, which keeps it off; in women it is about half methylated,
+        because the copy on the inactive X is unmarked and makes XIST
+        <Cite ids={[13]} />. Unmarked XIST DNA is even used as a sign of testicular cancer in men
+        <Cite ids={[14]} />. TCGA measured methylation (from 0, no marks, to 1, fully marked) in {has.length} of the tumours.
+        We average the 5 probes at the start of XIST that differ between normal male and female kidney.
+      </p>
+      <p>
+        <strong>My guess before looking:</strong> in the males with XIST switched on, the methylation will be mostly lower,
+        like in women.
+      </p>
+      <div role="img" aria-label="Scatter plot of tumours: XIST expression on the horizontal axis, XIST methylation on the vertical axis. Typical males are high on methylation and low on XIST; typical females are lower on methylation and high on XIST; the males with XIST on sit mostly at male-like methylation." style={{width: '100%', height: 380}}>
+        <ResponsiveContainer width="100%" height="100%">
+          <ScatterChart margin={{top: 8, right: 24, bottom: 40, left: 24}}>
+            <CartesianGrid strokeDasharray="3 3" />
+            <XAxis type="number" dataKey="x" name="XIST expression" tick={{fontSize: 16}} label={{value: 'XIST expression (log2)', position: 'insideBottom', offset: -28, fontSize: 16}} />
+            <YAxis type="number" dataKey="y" name="methylation" domain={[0.4, 1]} tick={{fontSize: 16}} label={{value: 'XIST methylation', angle: -90, position: 'insideLeft', fontSize: 16, dy: 60}} />
+            <Tooltip formatter={(v: unknown) => Number(v).toFixed(2)} />
+            <Legend verticalAlign="top" wrapperStyle={{fontSize: 16}} />
+            <ReferenceLine y={cut} stroke="#374151" strokeDasharray="6 4" label={{value: 'cut', position: 'insideTopLeft', fontSize: 16}} />
+            <Scatter name="typical male" data={pts(typMale)} fill={COLORS.male} />
+            <Scatter name="typical female" data={pts(typFemale)} fill={COLORS.female} shape="triangle" />
+            <Scatter name="male, XIST on (both on)" data={pts(bothOn)} fill="#0f766e" shape="diamond" />
+            <Scatter name="other" data={pts(others)} fill={COLORS.flag} shape="cross" />
+          </ScatterChart>
+        </ResponsiveContainer>
+      </div>
+      <p>
+        Typical male tumours have a median methylation of {medM.toFixed(2)}, typical female tumours {medF.toFixed(2)}; we call
+        a value <strong>female-like</strong> below the halfway point, {cut.toFixed(2)} (the same rule as for the Y copy
+        number). Only <strong>{low.length}</strong> of {bothOn.length} males with XIST on {low.length === 1 ? 'is' : 'are'} female-like. As a group they sit
+        just a little lower than typical males (median {medB.toFixed(2)} against {medM.toFixed(2)}), and in male tumours more
+        XIST goes with a little less methylation (correlation {corr.toFixed(2)}). My guess was{' '}
+        <strong>{guessRight ? 'right' : 'wrong'}</strong>.
+      </p>
+      <p>
+        So in most of these tumours, the start of XIST keeps most of its “off” marks. One explanation that fits: only some of
+        the tumour’s cells switched XIST on (and lost the marks), so the average over the whole sample drops only a little.
+        Methylation also gives a third check on the clear disagreements: see the last column of the table above.
+      </p>
     </>
   );
 }
@@ -1142,7 +1491,8 @@ export default function App() {
         <a href="https://xenabrowser.net/datapages/?cohort=TCGA%20Kidney%20Clear%20Cell%20Carcinoma%20(KIRC)">
           xenabrowser.net
         </a>
-        . TCGA open-access data. Real data, not simulated. The cell diagram was drawn for this page.
+        . Copy number (SNP6 segments and GISTIC2 by gene) and DNA methylation (Illumina 450k) from the same hub; mutations
+        from the MC3 project (gene level), also via UCSC Xena. TCGA open-access data. Real data, not simulated. The cell diagram was drawn for this page.
       </p>
     </main>
   );
