@@ -842,8 +842,15 @@ function DnaChecks({tumours, w, cuts}: {tumours: Row[]; w: number[]; cuts: Cuts}
   const pWt = kWt / wt.length;
   const [mLo, mHi] = binomRange(kMut, mut.length);
   const [wLo, wHi] = binomRange(kWt, wt.length);
-  // If mutants lost Y as often as the others (pWt), the chance of seeing kMut or more out of mut.length.
-  const tail = kMut === 0 ? 1 : 1 - binomCdf(kMut - 1, mut.length, pWt);
+  // Fisher's exact test (one-sided), chosen by the student: if mutation and Y loss were unrelated, pick
+  // mut.length of all maleBoth tumours at random as "mutants"; the chance that kMut or more of them are Y-lost.
+  // Each count i has chance C(K, i)·C(N−K, n−i) / C(N, n) (the hypergeometric distribution).
+  const N = maleBoth.length;
+  const K = kMut + kWt;
+  const n = mut.length;
+  const hyper = (i: number) => Math.exp(logChoose(K, i) + logChoose(N - K, n - i) - logChoose(N, n));
+  let tail = 0;
+  for (let i = kMut; i <= Math.min(K, n); i++) if (n - i <= N - K) tail += hyper(i);
   const guessRight = mut.length > 0 && kMut / mut.length < 0.4;
 
   return (
@@ -1015,14 +1022,16 @@ function DnaChecks({tumours, w, cuts}: {tumours: Row[]; w: number[]; cuts: Cuts}
         {mut.length ? pct(kMut / mut.length, 0) : '–'}.
       </p>
       <p>
-        <strong>How surprising is it?</strong> Suppose tumours with a <em>KDM5C</em> mutation lost the Y exactly as often as
-        the others ({pct(pWt)}). Then the number of Y-lost tumours among {mut.length} mutants follows a binomial
-        distribution, and the chance of seeing {kMut} or more is <strong>{tail < 0.001 ? tail.toExponential(1) : tail.toFixed(3)}</strong>.
-        {tail < 0.05
-          ? ` That is fairly rare (about 1 in ${Math.round(1 / tail)}), which hints that Y loss is more common with a KDM5C mutation, but only weakly.`
-          : ' That is not rare, so this data alone can’t show a link.'}{' '}
-        With only {mut.length} mutant tumours, this is a rough check: the rate for “not mutated” is itself an estimate, and
-        a different cut would change the counts. The 2025 study found low Y expression in 71–94% of its <em>KDM5C</em>-mutant
+        <strong>How surprising is it?</strong> We use <strong>Fisher’s exact test</strong>, the usual test for a table like
+        this one. In plain words: of these {N} male tumours, {K} are “Y lost”. Suppose the mutation had nothing to do with Y
+        loss, so the {n} mutant tumours were just {n} tumours picked at random from the {N}. How often would {kMut} or more of
+        them be “Y lost”? The answer is <strong>{tail < 0.001 ? tail.toExponential(1) : tail.toFixed(3)}</strong> (about 1 in{' '}
+        {Math.round(1 / tail)}).
+        {tail < 0.01
+          ? ' That would be rare, so the data suggest a link between KDM5C mutations and Y loss.'
+          : ' That is not very rare: at most a weak hint of a link, not evidence. A cut-off like 0.05 is a convention, not a law, and this result sits right around it.'}{' '}
+        Unlike a simple binomial check, this test doesn’t pretend that the Y-loss rate of the other tumours ({pct(pWt)}) is
+        known exactly. With only {n} mutant tumours, a different cut would easily change the counts. The 2025 study found low Y expression in 71–94% of its <em>KDM5C</em>-mutant
         tumours
         <Cite ids={[10]} />, far more than our {mut.length ? pct(kMut / mut.length, 0) : '–'}. Part of the gap is likely our
         strict cut, which counts only tumours with a strong drop in Y DNA.
